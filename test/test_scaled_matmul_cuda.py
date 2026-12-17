@@ -3023,18 +3023,52 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         sa[0, 1] = sb[1, 2] = 0xFF
         swizzle = mx_swizzle_for(device, a.dtype)
 
-        def scales(s):
+        def scales(s, is_b=False):
             s = s.view(torch.float8_e8m0fnu)
+            if is_b and "xpu" in device:
+                return s.t().contiguous()
             return s if swizzle == SwizzleType.NO_SWIZZLE else mx_scale_swizzle(s, a.dtype)
 
         out = scaled_mm_wrap(
-            a, b.t(), scales(sa), scales(sb),
+            a, b.t(), scales(sa), scales(sb, is_b=True),
             scale_recipe_a=ScalingType.BlockWise1x32, scale_recipe_b=ScalingType.BlockWise1x32,
             swizzle_a=swizzle, swizzle_b=swizzle, out_dtype=torch.bfloat16,
         )
         expected = torch.full_like(out, K)
         expected[0, :] = expected[:, 1] = float("nan")
         self.assertEqual(out, expected, equal_nan=True)
+
+class TestFP8MatmulXpuOnly(TestCase):
+
+    hw_classification = HardwareClassification.XPU
+
+    @unittest.skipIf(not PLATFORM_SUPPORTS_MX_GEMM, mx_skip_msg)
+    def test_blockwise_mxfp8_scale_balance_preserves_extreme_blocks(self, device):
+        M, K, N = 1, 128, 128
+        a = torch.ones(M, K, device=device).to(torch.float8_e4m3fn)
+        b = torch.ones(N, K, device=device).to(torch.float8_e4m3fn)
+        scale_a = torch.tensor(
+            [[254, 0, 0, 0]], dtype=torch.uint8, device=device
+        ).view(torch.float8_e8m0fnu)
+        scale_b = torch.tensor(
+            [[0], [254], [254], [254]], dtype=torch.uint8, device=device
+        ).expand(-1, N).contiguous().view(torch.float8_e8m0fnu)
+        swizzle = mx_swizzle_for(device, a.dtype)
+
+        out = scaled_mm_wrap(
+            a,
+            b.t(),
+            scale_a,
+            scale_b,
+            scale_recipe_a=ScalingType.BlockWise1x32,
+            scale_recipe_b=ScalingType.BlockWise1x32,
+            swizzle_a=swizzle,
+            swizzle_b=swizzle,
+            out_dtype=torch.bfloat16,
+        )
+        self.assertEqual(
+            out, torch.full((M, N), K, device=device, dtype=torch.bfloat16)
+        )
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_MX_GEMM or IS_WINDOWS, mx_skip_msg)
     @parametrize("recipe", ["mxfp8", "mxfp4", "nvfp4"])
@@ -5585,6 +5619,7 @@ class TestFP8MatmulMpsOnly(TestCase):
 
 instantiate_device_type_tests(TestFP8MatmulDevice, globals(), allow_xpu=True, allow_mps=True)
 instantiate_device_type_tests(TestFP8MatmulCudaOnly, globals(), only_for=("cuda",))
+instantiate_device_type_tests(TestFP8MatmulXpuOnly, globals(), only_for=("xpu",), allow_xpu=True)
 instantiate_device_type_tests(TestFP8MatmulMpsOnly, globals(), only_for=("mps",), allow_mps=True)
 
 if __name__ == '__main__':

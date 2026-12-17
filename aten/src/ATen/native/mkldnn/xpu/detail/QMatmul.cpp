@@ -8,6 +8,18 @@
 #include <ATen/native/mkldnn/xpu/detail/oneDNN.h>
 #include <ATen/native/mkldnn/xpu/detail/oneDNNContext.h>
 #include <c10/core/ScalarType.h>
+#include <ATen/ops/add.h>
+#include <ATen/ops/aminmax.h>
+#include <ATen/ops/exp2.h>
+#include <ATen/ops/log2.h>
+#include <ATen/ops/maximum.h>
+#include <ATen/ops/minimum.h>
+#include <ATen/ops/mul.h>
+#include <ATen/ops/nan_to_num.h>
+#include <ATen/ops/neg.h>
+#include <ATen/ops/round.h>
+#include <ATen/ops/rsub.h>
+#include <ATen/ops/sub.h>
 
 #include <oneapi/dnnl/dnnl.hpp>
 
@@ -481,11 +493,13 @@ static inline ScaleSpec make_scale_spec(
       // For SRC (A): scale shape [M, ceil_div(K, 32)], groups = {1, 32}
       // For WEI (B): scale shape [ceil_div(K, 32), N], groups = {32, 1}
       // mask={(1 << 0) | (1 << 1)}: Scale on both dim0 and dim1
-      // Scale dtype is e8m0
+      auto dt = (scale_dtype == at::kFloat8_e8m0fnu)
+          ? dnnl::memory::data_type::e8m0
+          : dnnl::memory::data_type::f32;
       return {
           (1 << 0) | (1 << 1),
           is_src ? dnnl::memory::dims{1, 32} : dnnl::memory::dims{32, 1},
-          dnnl::memory::data_type::e8m0};
+          dt};
     }
 
     case at::blas::ScalingType::BlockWise1x16: {
@@ -542,6 +556,41 @@ sycl::event scaled_matmul(
   const int64_t K_multiplier = is_fp4 ? 2 : 1;
   const int64_t K = mat1.size(1) * K_multiplier;
   const int64_t N = mat2.size(1);
+  // Balance opposing MX exponents to avoid scale overflow and underflow.
+  Tensor scale_a_f32;
+  Tensor scale_b_f32;
+  const Tensor* scale_a_ptr = &scale_a;
+  const Tensor* scale_b_ptr = &scale_b;
+  if (scaling_choice_a == at::blas::ScalingType::BlockWise1x32 &&
+      scaling_choice_b == at::blas::ScalingType::BlockWise1x32 &&
+      scale_a.scalar_type() == at::kFloat8_e8m0fnu &&
+      scale_b.scalar_type() == at::kFloat8_e8m0fnu) {
+    scale_a_f32 = scale_a.to(at::kFloat).contiguous();
+    scale_b_f32 = scale_b.to(at::kFloat).contiguous();
+    constexpr double min_e8m0_exponent = -127.0;
+    constexpr double max_e8m0_exponent = 127.0;
+    auto log2_a = at::log2(scale_a_f32);
+    auto log2_b = at::log2(scale_b_f32);
+    auto [min_a, max_a] =
+      at::aminmax(at::nan_to_num(log2_a, 0.0, 0.0, 0.0), 0);
+    auto [min_b, max_b] =
+      at::aminmax(at::nan_to_num(log2_b, 0.0, 0.0, 0.0), 1);
+    auto scale_shift = at::round(at::mul(at::sub(max_a, max_b), 0.5));
+    auto min_shift = at::maximum(
+      at::sub(max_a, max_e8m0_exponent),
+      at::rsub(min_b, min_e8m0_exponent));
+    auto max_shift = at::minimum(
+      at::add(min_a, -min_e8m0_exponent),
+      at::rsub(max_b, max_e8m0_exponent));
+    scale_shift = at::maximum(min_shift, at::minimum(scale_shift, max_shift));
+    scale_shift = at::nan_to_num(scale_shift, 0.0, 0.0, 0.0);
+    scale_a_f32 =
+      at::mul(scale_a_f32, at::exp2(at::neg(scale_shift)).unsqueeze(0));
+    scale_b_f32 =
+      at::mul(scale_b_f32, at::exp2(scale_shift).unsqueeze(1));
+    scale_a_ptr = &scale_a_f32;
+    scale_b_ptr = &scale_b_f32;
+  }
 
   // 1.1 Create memory descriptors. get_onednn_md() respects the tensor's real
   // strides and unpacks Float4_e2m1fn_x2 (2 logical elements per byte) into the
@@ -589,9 +638,11 @@ sycl::event scaled_matmul(
 
   // 1.2 Create primitive descriptor and set scales mask
   const ScaleSpec src_spec =
-      make_scale_spec(scaling_choice_a, M, K, N, "src", scale_a.scalar_type());
+      make_scale_spec(
+          scaling_choice_a, M, K, N, "src", scale_a_ptr->scalar_type());
   const ScaleSpec wei_spec =
-      make_scale_spec(scaling_choice_b, M, K, N, "wei", scale_b.scalar_type());
+      make_scale_spec(
+          scaling_choice_b, M, K, N, "wei", scale_b_ptr->scalar_type());
 
   dnnl::primitive_attr op_attr = dnnl::primitive_attr();
 
@@ -693,10 +744,10 @@ sycl::event scaled_matmul(
   }
 
   auto src_sc_mem = make_scale_mem_from_spec(
-      src_spec, src_spec.expected_numel(M, K, "src"), scale_a);
+      src_spec, src_spec.expected_numel(M, K, "src"), *scale_a_ptr);
 
   auto wei_sc_mem = make_scale_mem_from_spec(
-      wei_spec, wei_spec.expected_numel(N, K, "wei"), scale_b);
+      wei_spec, wei_spec.expected_numel(N, K, "wei"), *scale_b_ptr);
 
   args.insert({DNNL_ARG_ATTR_SCALES | DNNL_ARG_SRC, src_sc_mem});
   args.insert({DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, wei_sc_mem});
